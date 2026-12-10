@@ -1,0 +1,162 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GODOT_VERSION: "4.7.2"
+  GODOT_DIR: "4.7.2.stable"
+  APK_NAME: "mado-city.apk"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Unpack project assets
+        run: |
+          ZIP=$(ls -1 *project_pack*.zip 2>/dev/null | head -1)
+          test -n "$ZIP" || { echo "project pack zip missing"; exit 1; }
+          echo "unpacking $ZIP"
+          unzip -o -q "$ZIP" -d .
+          echo "--- unpacked:"
+          ls -1 assets
+          ls -1 assets/metro | head -5
+          ls -1 assets/kenney | head -5
+          ls -1 assets/res | head -5
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Use preinstalled Android SDK
+        run: |
+          SDK=/usr/local/lib/android/sdk
+          if [ ! -d "$SDK" ]; then SDK="$ANDROID_HOME"; fi
+          echo "ANDROID_HOME=$SDK" >> $GITHUB_ENV
+          echo "ANDROID_SDK_ROOT=$SDK" >> $GITHUB_ENV
+          echo "Using SDK at $SDK"
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" --licenses < /dev/null > /dev/null 2>&1 || true
+            "$SDK/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "build-tools;34.0.0" "platforms;android-34" > /dev/null 2>&1 || true
+          fi
+          echo "--- build-tools:"; ls "$SDK/build-tools" 2>/dev/null || echo none
+          echo "--- platforms:"; ls "$SDK/platforms" 2>/dev/null || echo none
+          test -n "$(ls -d "$SDK"/build-tools/* 2>/dev/null)" || { echo "no build-tools in SDK"; exit 1; }
+          test -n "$(ls -d "$SDK"/platforms/* 2>/dev/null)" || { echo "no platforms in SDK"; exit 1; }
+
+      - name: Cache Godot editor and export templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.godot-cache
+          key: godot-${{ env.GODOT_VERSION }}-linux
+
+      - name: Download Godot editor and export templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .godot-cache
+          curl -sSL -o /tmp/godot.zip "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
+          unzip -q /tmp/godot.zip -d .godot-cache
+          curl -sSL -o /tmp/templates.tpz "https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
+          unzip -q /tmp/templates.tpz -d /tmp/tpl
+          mkdir -p "$HOME/.local/share/godot/export_templates"
+          mv /tmp/tpl/templates "$HOME/.local/share/godot/export_templates/${GODOT_DIR}"
+          echo "templates installed"
+
+      - name: Make Godot available
+        run: |
+          if [ ! -f .godot-cache/godot ]; then
+            mv .godot-cache/Godot_v${GODOT_VERSION}-stable_linux.x86_64 .godot-cache/godot
+          fi
+          chmod +x .godot-cache/godot
+          ./.godot-cache/godot --headless --version
+
+      - name: Create debug keystore
+        run: |
+          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
+            -keystore "$GITHUB_WORKSPACE/debug.keystore" -storepass android \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
+
+      - name: Configure Godot editor settings
+        run: |
+          mkdir -p "$HOME/.config/godot"
+          cat > "$HOME/.config/godot/editor_settings-4.7.tres" <<EOF
+          [gd_resource type="EditorSettings" format=3]
+
+          [resource]
+
+          export/android/android_sdk_path = "$ANDROID_SDK_ROOT"
+          export/android/debug_keystore = "$GITHUB_WORKSPACE/debug.keystore"
+          export/android/debug_keystore_user = "androiddebugkey"
+          export/android/debug_keystore_pass = "android"
+          export/android/force_system_user = false
+          export/android/shutdown_adb_on_exit = true
+          EOF
+          cat "$HOME/.config/godot/editor_settings-4.7.tres"
+
+      - name: Import project resources
+        run: |
+          ./.godot-cache/godot --headless --import --path . || ./.godot-cache/godot --headless --editor --quit --path .
+
+      - name: Export APK
+        run: |
+          mkdir -p build
+          ./.godot-cache/godot --headless --verbose --export-debug "Android" "build/${APK_NAME}"
+          ls -la build
+
+      - name: Verify APK
+        run: |
+          test -s "build/${APK_NAME}" || { echo "APK missing"; exit 1; }
+          SIZE=$(stat -c%s "build/${APK_NAME}")
+          echo "APK size: $SIZE bytes"
+          if [ "$SIZE" -lt 3000000 ]; then echo "APK too small, export probably failed"; exit 1; fi
+          unzip -l "build/${APK_NAME}" | grep -E "assets/|lib/armeabi|lib/arm64" | head -20
+          unzip -l "build/${APK_NAME}" | grep -q "lib/arm64-v8a/libgodot_android.so" || { echo "missing godot lib 64"; exit 1; }
+          unzip -l "build/${APK_NAME}" | grep -q "lib/armeabi-v7a/libgodot_android.so" || { echo "missing godot lib 32"; exit 1; }
+          unzip -p "build/${APK_NAME}" assets/_cl_ || true
+
+      - name: Write version file
+        run: |
+          cat > build/version.json <<EOF
+          {
+            "version": "0.1.${{ github.run_number }}",
+            "code": ${{ github.run_number }},
+            "apk": "https://github.com/${{ github.repository }}/releases/download/v0.1.${{ github.run_number }}/${APK_NAME}",
+            "notes": "أول نسخة: السبلاش، القائمة الرئيسية، وشاشات ما قبل المباراة"
+          }
+          EOF
+          cat build/version.json
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mado-football-apk
+          path: |
+            build/${{ env.APK_NAME }}
+            build/version.json
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.1.${{ github.run_number }}
+          name: MADO Football 0.1.${{ github.run_number }}
+          body: |
+            نسخة جديدة من MADO Football.
+
+            - السبلاش وشاشة التحميل
+            - القائمة الرئيسية
+            - شاشات ما قبل المباراة: الوضع، الفريق، اللاعب، الملعب، الإعدادات
+          files: |
+            build/${{ env.APK_NAME }}
+            build/version.json
