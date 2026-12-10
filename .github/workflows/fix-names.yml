@@ -1,0 +1,33 @@
+name: Fix file names
+
+on:
+  push:
+    paths:
+      - ".github/workflows/fix-names.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  rename:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Strip numeric prefixes added by the upload UI
+        run: |
+          git config user.name "mado-bot"
+          git config user.email "mado-bot@users.noreply.github.com"
+          shopt -s nullglob
+          for f in [0-9]*-*; do
+            new="${f#[0-9]*-}"
+            if [ -e "$new" ]; then
+              echo "skip $f -> $new (exists)"
+              continue
+            fi
+            git mv "$f" "$new"
+            echo "$f -> $new"
+          done
+          git rm .github/workflows/fix-names.yml
+          git commit -m "fix file names" || echo "nothing to commit"
+          git push
