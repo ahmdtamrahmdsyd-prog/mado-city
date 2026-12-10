@@ -22,10 +22,9 @@ jobs:
 
       - name: Unpack project assets
         run: |
-          ZIP=$(ls -1 *project_pack*.zip 2>/dev/null | head -1)
-          test -n "$ZIP" || { echo "project pack zip missing"; exit 1; }
-          echo "unpacking $ZIP"
-          unzip -o -q "$ZIP" -d .
+          ZIPS=$(ls -1 *project_pack*.zip 2>/dev/null | sort -V)
+          test -n "$ZIPS" || { echo "project pack zip missing"; exit 1; }
+          for Z in $ZIPS; do echo "unpacking $Z"; unzip -o -q "$Z" -d .; done
           echo "--- unpacked:"
           ls -1 assets
           ls -1 assets/metro | head -5
